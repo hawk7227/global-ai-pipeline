@@ -1,6 +1,6 @@
 import { execSync } from 'child_process'
-import { readFileSync } from 'fs'
-import { fetchReleaseAuthorization, reportDelivery } from './control-plane'
+import { existsSync, readFileSync } from 'fs'
+import { fetchReleaseAuthorization, malformedSecrets, reportDelivery, reportTransition } from './control-plane'
 import { computeCandidateId, candidateChangedFiles } from './workspace-guard'
 
 /**
@@ -30,6 +30,24 @@ const resultPath = required('LIVE_REPAIR_RESULT_PATH')
 const repository = required('GITHUB_REPOSITORY')
 const githubToken = required('GITHUB_TOKEN')
 const workspace = required('GITHUB_WORKSPACE')
+
+// 2026-12-14: when the repair step died before writing a result, this step used to crash on the
+// missing file and nothing ever told the application, so the Repair Cockpit showed the task at
+// LOCATING_SOURCE indefinitely. Report the stop as a real FAILED transition (the state machine
+// allows FAILED from every non-terminal state) with the run that proves it, then exit non-zero.
+if (!existsSync(resultPath)) {
+  const runUrl = `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${repository}/actions/runs/${process.env.GITHUB_RUN_ID || ''}`
+  const detail = malformedSecrets.length
+    ? `Repository secret(s) ${malformedSecrets.join(', ')} contain a line break; re-enter them as one line.`
+    : 'The repair step ended without writing a result (see the run log).'
+  try {
+    await reportTransition(taskId, { state: 'FAILED', message: `Repair runner stopped before producing a result. ${detail} Run: ${runUrl}` })
+    console.log(`Reported FAILED for ${taskId}: ${detail}`)
+  } catch (error) {
+    console.error(`Could not report the stop to the control plane: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  process.exit(1)
+}
 
 // Context only. Never a decision input.
 const localResult = JSON.parse(readFileSync(resultPath, 'utf-8')) as {

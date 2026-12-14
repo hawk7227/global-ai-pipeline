@@ -12,6 +12,35 @@
 // runner reports what it did; the application decides what that means. Nothing in this
 // module can set current_state, final_status, or a delivery outcome directly.
 
+// 2026-12-14 (owner directive: restore the Repair Cockpit): every Live Repair run since at
+// least 2026-12-01 crashed on its first request with `Headers.append: "***\n***" is an
+// invalid header value` — a repository secret had been saved with a line break, and a
+// header value may not contain one. The run then wrote no result, finalize crashed too, and
+// the task stayed at LOCATING_SOURCE forever. Secrets are now normalized once, here, before
+// any module reads them (this module is imported by cloud-agent.ts and finalize.ts, so it is
+// evaluated first): surrounding whitespace and line breaks are removed. A secret that still
+// holds a line break INSIDE its value is not guessed at — it is named (never printed) so the
+// failure says which secret to re-enter.
+export const SECRET_ENV_NAMES = [
+  'AGENT_RUNTIME_KEY', 'OPENAI_API_KEY', 'MODEL_API_KEY', 'APP_DATA_URL', 'APP_DATA_SERVICE_KEY', 'LIVE_REPAIR_APP_URL', 'GITHUB_TOKEN',
+] as const
+export const malformedSecrets: string[] = []
+export function normalizeSecretEnv(env: Record<string, string | undefined> = process.env): string[] {
+  const bad: string[] = []
+  for (const name of SECRET_ENV_NAMES) {
+    const raw = env[name]
+    if (raw === undefined) continue
+    const trimmed = raw.trim()
+    if (trimmed !== raw) env[name] = trimmed
+    if (/[\r\n]/.test(trimmed)) bad.push(name)
+  }
+  return bad
+}
+malformedSecrets.push(...normalizeSecretEnv())
+if (malformedSecrets.length) {
+  console.error(`::error::These repository secrets contain a line break inside the value and cannot be sent as a header: ${malformedSecrets.join(', ')}. Re-enter each as a single line (Settings → Secrets → Actions).`)
+}
+
 export type RepairState =
   | 'RECEIVED' | 'EVIDENCE_VALIDATED' | 'REVISION_ESTABLISHED' | 'LOCATING_SOURCE' | 'DEFECT_REPRODUCED'
   | 'DIAGNOSED' | 'CHECKPOINT_CREATED' | 'PATCHING' | 'STATIC_CHECK' | 'TESTING' | 'BUILDING'
@@ -41,6 +70,7 @@ export type ReleaseAuthorization = {
 function requiredEnv(name: string): string {
   const value = process.env[name]
   if (!value) throw new Error(`${name} is required.`)
+  if (/[\r\n]/.test(value)) throw new Error(`${name} contains a line break inside its value; re-enter the repository secret as a single line.`)
   return value
 }
 
