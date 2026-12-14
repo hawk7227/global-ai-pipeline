@@ -1,4 +1,4 @@
-import { Agent, run, tool } from '@openai/agents'
+import { Agent, run, tool, setDefaultOpenAIKey, setTracingExportApiKey } from '@openai/agents'
 import { execSync } from 'child_process'
 import { readFileSync, writeFileSync, readdirSync, statSync, appendFileSync } from 'fs'
 import { resolve, join, relative, sep } from 'path'
@@ -6,6 +6,15 @@ import { z } from 'zod'
 import { fetchProtectionSurface, pingControlPlane, reportNote, reportTransition, submitReceipt, submitResult, type ProtectionSurface } from './live-repair/control-plane'
 import { guardWorkspaceWrite, commandCanMutateSource, computeCandidateId, candidateDiff } from './live-repair/workspace-guard'
 
+// 2026-12-14: MODEL_API_KEY is stored with a trailing line break (diagnostic run 49314625060: 165 chars, 164 trimmed,
+// trimmed key → OpenAI 200). @openai/agents is imported before control-plane.ts normalizes the environment, so it could
+// see the raw value and every call failed as "Connection error". Hand the library the trimmed key explicitly.
+const modelKey = (process.env.OPENAI_API_KEY || '').trim()
+if (modelKey) {
+  process.env.OPENAI_API_KEY = modelKey
+  setDefaultOpenAIKey(modelKey)
+  setTracingExportApiKey(modelKey)
+}
 const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd()
 const taskId = requiredEnv('LIVE_REPAIR_TASK_ID')
 const appDataUrl = requiredEnv('APP_DATA_URL').replace(/\/$/, '')
