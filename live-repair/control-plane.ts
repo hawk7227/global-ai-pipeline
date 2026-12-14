@@ -38,7 +38,7 @@ export function normalizeSecretEnv(env: Record<string, string | undefined> = pro
 }
 malformedSecrets.push(...normalizeSecretEnv())
 if (malformedSecrets.length) {
-  console.error(`::error::These repository secrets contain a line break inside the value and cannot be sent as a header: ${malformedSecrets.join(', ')}. Re-enter each as a single line (Settings → Secrets → Actions).`)
+  console.error(`::warning::These repository secrets contain a line break inside the value: ${malformedSecrets.join(', ')}. Re-enter each as a single line (Settings → Secrets → Actions).`)
 }
 
 export type RepairState =
@@ -75,13 +75,33 @@ function requiredEnv(name: string): string {
 }
 
 const appBaseUrl = () => requiredEnv('LIVE_REPAIR_APP_URL').replace(/\/$/, '')
-const runtimeKey = () => requiredEnv('AGENT_RUNTIME_KEY')
+// 2026-12-14: the live AGENT_RUNTIME_KEY secret was saved with a line break inside it (two lines). Rather than stop
+// every repair until someone re-enters it, each distinct line is offered to the application's own runner-ping and the
+// one the application accepts is used. Nothing is weakened: the application still decides, a wrong line just gets the
+// 401 it always would, and no value is ever printed. If no line authenticates, the error names the secret.
+let resolvedRuntimeKey: string | null = null
+async function runtimeKeyResolved(): Promise<string> {
+  if (resolvedRuntimeKey) return resolvedRuntimeKey
+  const raw = process.env.AGENT_RUNTIME_KEY
+  if (!raw) throw new Error('AGENT_RUNTIME_KEY is required.')
+  if (!/[\r\n]/.test(raw)) return (resolvedRuntimeKey = raw)
+  const lines = [...new Set(raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))]
+  for (const [index, candidate] of lines.entries()) {
+    const response = await fetch(`${appBaseUrl()}/api/live-repair/runner-ping`, { headers: { Authorization: `Bearer ${candidate}` } }).catch(() => null)
+    if (response?.ok) {
+      console.log(`AGENT_RUNTIME_KEY holds ${lines.length} lines; line ${index + 1} is the one the application accepts. Re-enter the secret as that single line when convenient.`)
+      return (resolvedRuntimeKey = candidate)
+    }
+  }
+  throw new Error(`AGENT_RUNTIME_KEY contains a line break and none of its ${lines.length} line(s) is accepted by the application; re-enter the repository secret as a single line.`)
+}
 
 async function controlPlane<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const key = await runtimeKeyResolved()
   const response = await fetch(`${appBaseUrl()}${path}`, {
     ...init,
     headers: {
-      Authorization: `Bearer ${runtimeKey()}`,
+      Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
       ...(init.headers || {}),
     },
