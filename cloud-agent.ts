@@ -15,6 +15,17 @@ if (modelKey) {
   setDefaultOpenAIKey(modelKey)
   setTracingExportApiKey(modelKey)
 }
+
+// 2026-12-14: the context firewall refuses any single text block over 20,000 characters
+// (CONTEXT_FIREWALL_TEXT_BLOCK_TOO_LARGE, run 49318884919), and every tool here could return more: a whole file, the
+// whole file index, full command output, every console error. The limit is a deliberate safety boundary, so tools now
+// return bounded pieces and say how to ask for the rest instead of the limit being raised.
+const TOOL_TEXT_LIMIT = 15000
+function clipText(text: string, limit = TOOL_TEXT_LIMIT, keep: 'start' | 'end' = 'start'): string {
+  if (text.length <= limit) return text
+  const note = `\n[clipped: ${text.length - limit} of ${text.length} characters omitted]\n`
+  return keep === 'start' ? text.slice(0, limit) + note : note + text.slice(text.length - limit)
+}
 const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd()
 const taskId = requiredEnv('LIVE_REPAIR_TASK_ID')
 const appDataUrl = requiredEnv('APP_DATA_URL').replace(/\/$/, '')
@@ -238,9 +249,9 @@ function listChangedFiles(): string[] {
 
 const scanDirectoryTree = tool({
   name: 'scanDirectoryTree',
-  description: 'Returns a bounded repository file index for source discovery. Generated, dependency, VCS, and secret-bearing paths are excluded.',
-  parameters: z.object({}),
-  execute: async () => {
+  description: 'Returns a bounded repository file index for source discovery. Generated, dependency, VCS, and secret-bearing paths are excluded. Pass a folder (e.g. "app" or "components/live-repair") to list only that part; the full index is clipped when large.',
+  parameters: z.object({ folder: z.string().nullable().describe('Folder relative to the repository root, or null for the whole repository.') }),
+  execute: async ({ folder }) => {
     const files: string[] = []
     const excluded = new Set(['node_modules', '.git', '.vercel', '.next', 'dist', 'build', 'coverage'])
     const walk = (dir: string) => {
@@ -253,20 +264,27 @@ const scanDirectoryTree = tool({
         else files.push(rel)
       }
     }
-    walk(workspaceDir)
-    return { status: 'SUCCESS', files }
+    const start = folder ? resolveWorkspacePath(folder) : workspaceDir
+    walk(start)
+    const listing = files.join('\n')
+    return { status: 'SUCCESS', total: files.length, files: clipText(listing, TOOL_TEXT_LIMIT), hint: listing.length > TOOL_TEXT_LIMIT ? 'Clipped. Call again with a folder to see the rest.' : null }
   },
 })
 
 const readTargetFile = tool({
   name: 'readTargetFile',
-  description: 'Reads an exact non-secret workspace file after its path has been established.',
-  parameters: z.object({ relativePath: z.string() }),
-  execute: async ({ relativePath }) => {
+  description: 'Reads an exact non-secret workspace file after its path has been established. Large files come back in line ranges: pass startLine/endLine (1-based) to read further.',
+  parameters: z.object({ relativePath: z.string(), startLine: z.number().int().min(1).nullable(), endLine: z.number().int().min(1).nullable() }),
+  execute: async ({ relativePath, startLine, endLine }) => {
     try {
       if (isSensitivePath(relativePath)) return { status: 'ERROR', message: 'Sensitive files are not readable by the repair agent.' }
       const target = resolveWorkspacePath(relativePath)
-      return { status: 'SUCCESS', content: readFileSync(target, 'utf-8') }
+      const lines = readFileSync(target, 'utf-8').split('\n')
+      const from = Math.max(1, startLine ?? 1)
+      let to = Math.min(lines.length, endLine ?? lines.length)
+      let content = lines.slice(from - 1, to).join('\n')
+      while (content.length > TOOL_TEXT_LIMIT && to > from) { to = from + Math.max(1, Math.floor((to - from) / 2)); content = lines.slice(from - 1, to).join('\n') }
+      return { status: 'SUCCESS', totalLines: lines.length, startLine: from, endLine: to, content: clipText(content), more: to < lines.length ? `Lines ${to + 1}-${lines.length} not shown; call again with startLine ${to + 1}.` : null }
     } catch (error) {
       return { status: 'ERROR', message: error instanceof Error ? error.message : String(error) }
     }
@@ -418,12 +436,12 @@ const runLiveCommand = tool({
       } catch (receiptError) {
         // A rejected receipt means the gate has no accepted evidence, which the control
         // plane will treat as unverified. Surfaced rather than swallowed.
-        return { status: 'RECEIPT_REJECTED', exitCode, output, message: receiptError instanceof Error ? receiptError.message : String(receiptError) }
+        return { status: 'RECEIPT_REJECTED', exitCode, output: clipText(output, TOOL_TEXT_LIMIT, 'end'), message: receiptError instanceof Error ? receiptError.message : String(receiptError) }
       }
     }
 
-    if (failed) return { status: 'FAILED', exitCode, output }
-    return { status: 'SUCCESS', output, candidateId }
+    if (failed) return { status: 'FAILED', exitCode, output: clipText(output, TOOL_TEXT_LIMIT, 'end') }
+    return { status: 'SUCCESS', output: clipText(output, TOOL_TEXT_LIMIT, 'end'), candidateId }
   },
 })
 
@@ -575,7 +593,16 @@ ORDERED REPAIR PROTOCOL:
     shareThinking, scanDirectoryTree, readTargetFile, recordDiagnosis, createSourceCheckpoint, patchCodeDiff, runLiveCommand, rollbackWorkspace, completeRepair],
 })
 
-const objective = `Execute this repair task exactly as submitted:\n${JSON.stringify(task, null, 2)}`
+const boundedTask = (() => {
+  const evidence = (task.evidence && typeof task.evidence === 'object') ? { ...(task.evidence as Record<string, unknown>) } : task.evidence
+  if (evidence && typeof evidence === 'object' && Array.isArray((evidence as { consoleErrors?: unknown }).consoleErrors)) {
+    const errors = (evidence as { consoleErrors: string[] }).consoleErrors
+    ;(evidence as { consoleErrors: string[] }).consoleErrors = errors.slice(0, 15).map((line) => clipText(String(line), 600))
+    if (errors.length > 15) (evidence as Record<string, unknown>).consoleErrorsOmitted = errors.length - 15
+  }
+  return { ...task, evidence }
+})()
+const objective = clipText(`Execute this repair task exactly as submitted:\n${JSON.stringify(boundedTask, null, 2)}`, 18000)
 
 try {
   await run(agent, objective)
