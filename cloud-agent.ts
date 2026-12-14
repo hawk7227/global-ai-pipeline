@@ -605,7 +605,10 @@ const boundedTask = (() => {
 const objective = clipText(`Execute this repair task exactly as submitted:\n${JSON.stringify(boundedTask, null, 2)}`, 18000)
 
 try {
-  await run(agent, objective)
+  // 2026-12-14: @openai/agents stops at 10 turns by default (run 49319659403: "Max turns (10) exceeded" while still
+  // discovering source). A full repair is discover → read → diagnose → checkpoint → patch → checks → verify → complete.
+  // Command spending stays bounded by LIVE_REPAIR_MAX_ATTEMPTS; this only bounds conversation turns.
+  await run(agent, objective, { maxTurns: Number(process.env.LIVE_REPAIR_MAX_TURNS || 40) })
   if (!terminalResult) {
     const actualChangedFiles = listChangedFiles()
     const fallback: FinalResult = {
