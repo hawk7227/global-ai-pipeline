@@ -597,12 +597,26 @@ try {
     rollback: { needed: changedFiles.length > 0, completed: checkpointSha ? listChangedFiles().length === 0 : changedFiles.length === 0 },
     failureCode: 'BEHAVIOR_NOT_FIXED', humanConfirmationReason: null,
   }
+  // 2026-12-14: the result is submitted BEFORE the FAILED transition. In the other order the task was already
+  // terminal, the control plane refused the result (409) and no result artifact was written, so the workflow's
+  // "Require terminal repair result" step failed on top of the real error.
   try {
-    if (currentState !== 'FAILED' && stateTransitions[currentState].includes('FAILED')) await emitStatus('FAILED', 'Repair execution failed.', null, message)
     await persistFinalResult(fallback)
   } catch (persistenceError) {
-    console.error('Unable to persist repair failure state:', persistenceError instanceof Error ? persistenceError.message : String(persistenceError))
+    console.error('Unable to persist repair failure result:', persistenceError instanceof Error ? persistenceError.message : String(persistenceError))
+    try { writeFileSync(resultPath, JSON.stringify(fallback, null, 2)) } catch { /* the finalize step reports the stop */ }
   }
-  console.error('Live repair execution failed:', message)
+  try {
+    if (currentState !== 'FAILED' && stateTransitions[currentState].includes('FAILED')) await emitStatus('FAILED', 'Repair execution failed.', null, message)
+  } catch (transitionError) {
+    console.error('Unable to report the FAILED transition:', transitionError instanceof Error ? transitionError.message : String(transitionError))
+  }
+  // A provider "Connection error" says nothing on its own; print the cause chain (codes and messages only).
+  const causes: string[] = []
+  for (let cause = (error as { cause?: unknown })?.cause, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
+    const c = cause as { name?: string; code?: string; message?: string }
+    causes.push([c.name, c.code, c.message].filter(Boolean).join(': '))
+  }
+  console.error('Live repair execution failed:', message, causes.length ? `| cause: ${causes.join(' <- ')}` : '')
   process.exitCode = 1
 }
