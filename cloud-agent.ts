@@ -622,6 +622,28 @@ const completeRepair = tool({
   },
 })
 
+
+// 2026-12-14 (task 66a1…, run 49325490694): `npm run build` failed on the untouched checkpoint in the runner only because
+// NEXT_PUBLIC_SUPABASE_URL / _ANON_KEY are not set there ("supabaseUrl is required" while prerendering), so no repair
+// could ever reach runtime verification. NEXT_PUBLIC_* values are public by definition (shipped to every browser), so
+// any the repository declares in .env.example and the runner lacks get an inert placeholder for builds and local runs.
+// Server secrets are never invented; a check that needs them still fails honestly, at baseline and candidate alike.
+function fillPublicBuildPlaceholders() {
+  const filled: string[] = []
+  for (const file of ['.env.example', '.env.local.example', '.env.sample']) {
+    const path = join(workspaceDir, file)
+    if (!existsSync(path)) continue
+    for (const match of readFileSync(path, 'utf-8').matchAll(/^\s*(NEXT_PUBLIC_[A-Z0-9_]+)\s*=/gm)) {
+      const name = match[1]
+      if (process.env[name]) continue
+      process.env[name] = /URL$/.test(name) ? 'http://127.0.0.1:9' : 'ci-placeholder'
+      filled.push(name)
+    }
+  }
+  if (filled.length) console.log(`Public build placeholders set (not secrets): ${filled.join(', ')}`)
+}
+fillPublicBuildPlaceholders()
+
 // Fail fast and unambiguously on a runtime-key mismatch.
 const ping = await pingControlPlane()
 console.log(`Control plane reachable and authenticated. Policy ${ping.policyVersion ?? 'unknown'}.`)
@@ -701,7 +723,7 @@ ORDERED REPAIR PROTOCOL:
 5. Call createSourceCheckpoint.
 6. Apply the minimum surgical patch with patchCodeDiff.
 7. Run applicable static checks, tests, and build commands using runLiveCommand in source-established order.
-8. Verify the exact requested behavior. For unavailable visual proof, do not self-certify; use HUMAN_CONFIRMATION_REQUIRED.
+8. Verify the exact requested behavior. For routes and pages, build once, then in ONE runLiveCommand start the app in the background (e.g. "npx next start -p 3210 > /tmp/app.log 2>&1 & PID=$!; sleep 8; node -e ...; kill $PID" — the output redirect is required or the command never returns), wait a few seconds, request the route with node -e and fetch (curl is unavailable) and print the status, location and the part of the body that proves the behavior, then stop the server. A Next page that only calls redirect() is prerendered: its body carries NEXT_REDIRECT and the browser follows it. For unavailable visual proof, do not self-certify; use HUMAN_CONFIRMATION_REQUIRED.
 9. Run proportional adjacent regression checks.
 10. Call completeRepair exactly once with changed files matching actual Git state.
 `,
