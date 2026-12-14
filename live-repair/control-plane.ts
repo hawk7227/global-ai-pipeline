@@ -86,14 +86,17 @@ async function runtimeKeyResolved(): Promise<string> {
   if (!raw) throw new Error('AGENT_RUNTIME_KEY is required.')
   if (!/[\r\n]/.test(raw)) return (resolvedRuntimeKey = raw)
   const lines = [...new Set(raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))]
+  const outcomes: string[] = []
   for (const [index, candidate] of lines.entries()) {
-    const response = await fetch(`${appBaseUrl()}/api/live-repair/runner-ping`, { headers: { Authorization: `Bearer ${candidate}` } }).catch(() => null)
+    const response = await fetch(`${appBaseUrl()}/api/live-repair/runner-ping`, { headers: { Authorization: `Bearer ${candidate}` } })
+      .catch((error: unknown) => { outcomes.push(`line ${index + 1}: no response (${error instanceof Error ? error.message : String(error)})`); return null })
+    if (response && !response.ok) outcomes.push(`line ${index + 1}: HTTP ${response.status}`)
     if (response?.ok) {
       console.log(`AGENT_RUNTIME_KEY holds ${lines.length} lines; line ${index + 1} is the one the application accepts. Re-enter the secret as that single line when convenient.`)
       return (resolvedRuntimeKey = candidate)
     }
   }
-  throw new Error(`AGENT_RUNTIME_KEY contains a line break and none of its ${lines.length} line(s) is accepted by the application; re-enter the repository secret as a single line.`)
+  throw new Error(`AGENT_RUNTIME_KEY contains a line break and none of its ${lines.length} line(s) is accepted by the application (${outcomes.join('; ')}); set AGENT_RUNTIME_KEY to the same single-line value on the repository secret and on the application's deployment.`)
 }
 
 async function controlPlane<T>(path: string, init: RequestInit = {}): Promise<T> {
