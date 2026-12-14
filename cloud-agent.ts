@@ -428,6 +428,7 @@ const patchCodeDiff = tool({
 
 
 let baselineWorktree: string | null = null
+const baselineOutputs = new Map<string, string>()
 function ensureBaseline(name: string, command: string) {
   if (!checkpointSha) return
   if (baselineChecks.some((check) => check.name.trim().toLowerCase() === name.trim().toLowerCase())) return
@@ -448,6 +449,7 @@ function ensureBaseline(name: string, command: string) {
       output = failure.stdout || failure.stderr || failure.message || 'Command failed.'
       failed = true
     }
+    baselineOutputs.set(name.trim().toLowerCase(), output)
     baselineChecks.push({ name, status: failed ? 'FAIL' : 'PASS', detail: failed ? `Baseline (checkpoint ${checkpointSha.slice(0, 7)}): ${output.slice(0, 480)}` : null })
     console.log(`Baseline recorded for ${name}: ${failed ? 'FAIL (pre-existing)' : 'PASS'}`)
   } catch (error) {
@@ -505,7 +507,7 @@ const runLiveCommand = tool({
       ensureBaseline(checkRecord.name, command)
       candidateChecks.push(checkRecord)
     }
-    else baselineChecks.push(checkRecord)
+    else { baselineChecks.push(checkRecord); baselineOutputs.set(checkRecord.name.trim().toLowerCase(), output) }
 
     // A verification execution produces a receipt. This is the only way a required gate
     // can reach PASS: the outcome comes from the command's exit status, not from prose.
@@ -533,6 +535,24 @@ const runLiveCommand = tool({
       }
     }
 
+    // 2026-12-14 (task be02832e): a check that already failed on the untouched checkpoint was reported to the agent as a
+    // plain FAILED, so it gave up at STATIC_CHECK although its one-file change added no error. Tell it what is new.
+    if (failed && candidateId) {
+      const before = baselineChecks.find((check) => check.name.trim().toLowerCase() === checkRecord.name.trim().toLowerCase())
+      const baselineOutput = baselineOutputs.get(checkRecord.name.trim().toLowerCase())
+      if (before?.status === 'FAIL' && baselineOutput !== undefined) {
+        const known = new Set(baselineOutput.split('\n').map((line) => line.trim()).filter(Boolean))
+        const introduced = output.split('\n').map((line) => line.trim()).filter((line) => line && !known.has(line))
+        return {
+          status: introduced.length ? 'FAILED_WITH_NEW_ERRORS' : 'FAILED_PRE_EXISTING_ONLY',
+          exitCode,
+          note: introduced.length
+            ? `This check also fails on the untouched checkpoint. ${introduced.length} output line(s) are new with your change; fix those.`
+            : 'This check fails identically on the untouched checkpoint: every failure is pre-existing and none was introduced by your change. Continue the repair (the control plane records these as pre-existing); do not try to fix unrelated pre-existing failures.',
+          newLines: clipText(introduced.join('\n'), 8000),
+        }
+      }
+    }
     if (failed) return { status: 'FAILED', exitCode, output: clipText(output, TOOL_TEXT_LIMIT, 'end') }
     return { status: 'SUCCESS', output: clipText(output, TOOL_TEXT_LIMIT, 'end'), candidateId }
   },
