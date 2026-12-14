@@ -723,7 +723,7 @@ ORDERED REPAIR PROTOCOL:
 5. Call createSourceCheckpoint.
 6. Apply the minimum surgical patch with patchCodeDiff.
 7. Run applicable static checks, tests, and build commands using runLiveCommand in source-established order.
-8. Verify the exact requested behavior. For routes and pages, build once, then in ONE runLiveCommand start the app in the background (e.g. "npx next start -p 3210 > /tmp/app.log 2>&1 & PID=$!; sleep 8; node -e ...; kill $PID" — the output redirect is required or the command never returns), wait a few seconds, request the route with node -e and fetch (curl is unavailable) and print the status, location and the part of the body that proves the behavior, then stop the server. A Next page that only calls redirect() is prerendered: its body carries NEXT_REDIRECT and the browser follows it. For unavailable visual proof, do not self-certify; use HUMAN_CONFIRMATION_REQUIRED.
+8. Verify the exact requested behavior. For routes and pages, build once, then in ONE runLiveCommand start the app in the background (e.g. "npx next start -p 3210 > /dev/null 2>&1 & PID=$!; sleep 8; node -e ...; kill $PID" — send the server output to /dev/null (required, or the command never returns; redirects to files are refused)), wait a few seconds, request the route with node -e and fetch (curl is unavailable) and print the status, location and the part of the body that proves the behavior, then stop the server. A Next page that only calls redirect() is prerendered: its body carries NEXT_REDIRECT and the browser follows it. For unavailable visual proof, do not self-certify; use HUMAN_CONFIRMATION_REQUIRED.
 9. Run proportional adjacent regression checks.
 10. Call completeRepair exactly once with changed files matching actual Git state.
 `,

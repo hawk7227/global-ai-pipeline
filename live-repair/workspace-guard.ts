@@ -98,9 +98,16 @@ const MUTATING_COMMAND_PATTERNS = [
   />>?\s*\S/,
 ]
 
+// 2026-12-14: discarding output (`> /dev/null`, `2>/dev/null`, `&> /dev/null`) and duplicating a stream (`2>&1`) cannot
+// write any file, but the redirect pattern refused them, so a repair could never start the app in the background to
+// verify a route (run 49327337494). Only those exact forms are removed before matching; every redirect to a file is
+// still refused.
+const HARMLESS_REDIRECTS = /(?:\d|&)?>{1,2}\s*\/dev\/null\b|\d?>&\d\b/g
+
 export function commandCanMutateSource(command: string): { capable: boolean; matched: string | null } {
+  const checked = command.replace(HARMLESS_REDIRECTS, ' ')
   for (const pattern of MUTATING_COMMAND_PATTERNS) {
-    const match = pattern.exec(command)
+    const match = pattern.exec(checked)
     if (match) return { capable: true, matched: match[0].trim() }
   }
   return { capable: false, matched: null }
