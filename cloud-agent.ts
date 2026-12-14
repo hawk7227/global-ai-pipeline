@@ -1,7 +1,7 @@
 import { Agent, run, tool, setDefaultOpenAIKey, setTracingExportApiKey } from '@openai/agents'
 import { execSync } from 'child_process'
-import { readFileSync, writeFileSync, readdirSync, statSync, appendFileSync } from 'fs'
-import { resolve, join, relative, sep } from 'path'
+import { readFileSync, writeFileSync, readdirSync, statSync, appendFileSync, existsSync, mkdirSync } from 'fs'
+import { resolve, join, relative, sep, dirname } from 'path'
 import { z } from 'zod'
 import { fetchProtectionSurface, pingControlPlane, reportNote, reportTransition, submitReceipt, submitResult, type ProtectionSurface } from './live-repair/control-plane'
 import { guardWorkspaceWrite, commandCanMutateSource, computeCandidateId, candidateDiff } from './live-repair/workspace-guard'
@@ -324,6 +324,42 @@ const createSourceCheckpoint = tool({
   },
 })
 
+// 2026-12-14: patchCodeDiff can only edit an existing file, so a defect whose fix is a missing file (task 6618a89e:
+// no app/page.tsx at the site root) could be diagnosed but never repaired ("patchCodeDiff app/page.tsx returned ENOENT").
+// createSourceFile adds exactly one NEW file under the same rules as a patch: checkpoint first, no sensitive paths, the
+// control plane's protection surface checked before any byte is written, a stated requirement, and never an overwrite.
+// The file is registered with `git add -N` so the candidate diff and candidate id the control plane adjudicates include it.
+const createSourceFile = tool({
+  name: 'createSourceFile',
+  description: 'Creates one new source file that does not exist yet (never overwrites). Use only when the established fix requires a missing file; use patchCodeDiff for every change to an existing file.',
+  parameters: z.object({
+    relativePath: z.string(),
+    content: z.string().min(1),
+    requirement: z.string().min(1).describe('Which established finding requires this new file.'),
+  }),
+  execute: async ({ relativePath, content, requirement }) => {
+    if (!checkpointSha) return { status: 'ERROR', message: 'A source checkpoint is required before creating a file.' }
+    if (isSensitivePath(relativePath)) return { status: 'ERROR', message: 'Sensitive files cannot be created.' }
+    if (protectionSurface) {
+      const guard = guardWorkspaceWrite({ targetPath: relativePath, workspaceDir, surface: protectionSurface })
+      if (!guard.allowed) return { status: 'BLOCKED', message: guard.reason ?? 'Mutation refused by the enforcement protection surface.' }
+    }
+    try {
+      const target = resolveWorkspacePath(relativePath)
+      if (existsSync(target)) return { status: 'ERROR', message: `${relativePath} already exists; use patchCodeDiff to change it.` }
+      if (currentState === 'CHECKPOINT_CREATED') await emitStatus('PATCHING', 'Applying the bounded source repair.', relativePath)
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, content, { encoding: 'utf-8', flag: 'wx' })
+      execSync(`git add -N -- ${JSON.stringify(relative(workspaceDir, target))}`, { cwd: workspaceDir, stdio: 'pipe' })
+      mutationRationales.push({ path: relativePath, requirement, necessary: true })
+      candidateId = computeCandidateId(workspaceDir, checkpointSha)
+      return { status: 'SUCCESS', message: `Created ${relativePath}.`, candidateId }
+    } catch (error) {
+      return { status: 'ERROR', message: error instanceof Error ? error.message : String(error) }
+    }
+  },
+})
+
 const patchCodeDiff = tool({
   name: 'patchCodeDiff',
   description: 'Performs one exact surgical search-and-replace patch in a workspace file.',
@@ -591,7 +627,7 @@ ORDERED REPAIR PROTOCOL:
 10. Call completeRepair exactly once with changed files matching actual Git state.
 `,
   tools: [
-    shareThinking, scanDirectoryTree, readTargetFile, recordDiagnosis, createSourceCheckpoint, patchCodeDiff, runLiveCommand, rollbackWorkspace, completeRepair],
+    shareThinking, scanDirectoryTree, readTargetFile, recordDiagnosis, createSourceCheckpoint, patchCodeDiff, createSourceFile, runLiveCommand, rollbackWorkspace, completeRepair],
 })
 
 const boundedTask = (() => {
