@@ -465,13 +465,17 @@ const runLiveCommand = tool({
     purpose: z.enum(['STATIC_CHECK', 'TESTING', 'BUILDING', 'BEHAVIOR_VERIFY', 'REGRESSION_VERIFY']),
   }),
   execute: async ({ command, purpose }) => {
-    if (!shellCommandAllowed(command)) return { status: 'BLOCKED', output: 'Command blocked by repair runner policy.' }
+    if (!shellCommandAllowed(command)) {
+      console.log(`[blocked] ${purpose} · ${command} — runner policy (network utility, env dump, destructive git, .env or credential term)`)
+      return { status: 'BLOCKED', output: 'Command blocked by repair runner policy: network utilities (curl, wget…), env dumps, destructive git, .env files and credential terms are not allowed. Use node -e with fetch for HTTP checks.' }
+    }
 
     // A guarded patch tool with an unguarded shell is not protection. In-place editors and
     // file movers can reach protected source without passing the write guard, so they are
     // refused for an ordinary repair; source mutation must go through patchCodeDiff.
     const mutating = commandCanMutateSource(command)
     if (mutating.capable && protectionSurface?.taskClass !== 'CONTROL_PLANE_MAINTENANCE') {
+      console.log(`[blocked] ${purpose} · ${command} — can mutate source (matched "${mutating.matched}")`)
       return {
         status: 'BLOCKED',
         output: `This command can modify source outside the guarded patch path (matched "${mutating.matched}"). Use patchCodeDiff so the target is checked against the enforcement protection surface before any write.`,
@@ -479,7 +483,10 @@ const runLiveCommand = tool({
     }
 
     activeBudget.attempts += 1
-    if (activeBudget.attempts > activeBudget.maxAttempts) return { status: 'BUDGET_EXHAUSTED', output: 'Configured repair execution-attempt budget exhausted.' }
+    if (activeBudget.attempts > activeBudget.maxAttempts) {
+      console.log(`[blocked] ${purpose} · ${command} — execution budget exhausted (${activeBudget.maxAttempts})`)
+      return { status: 'BUDGET_EXHAUSTED', output: 'Configured repair execution-attempt budget exhausted.' }
+    }
     if (currentState !== purpose) await emitStatus(purpose, `${purpose.replaceAll('_', ' ').toLowerCase()} running.`)
 
     const startedAt = new Date().toISOString()
