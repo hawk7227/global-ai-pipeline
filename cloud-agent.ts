@@ -495,6 +495,7 @@ const runLiveCommand = tool({
       failed = true
     }
     const finishedAt = new Date().toISOString()
+    console.log(`[step] ${purpose} · ${command} → exit ${exitCode}${candidateId ? ' (candidate)' : ' (baseline)'}`)
 
     // Checks are recorded on both sides of the checkpoint so the control plane can tell a
     // pre-existing failure from one this candidate created.
@@ -589,6 +590,7 @@ const completeRepair = tool({
     humanConfirmationReason: z.string().nullable(),
   }),
   execute: async (input) => {
+    console.log(`[completeRepair] ${input.status} failureCode=${input.failureCode ?? '-'} gates=${input.verification.map((v) => `${v.gate}:${v.status}`).join(',') || '(none)'} reason=${(input.humanConfirmationReason ?? input.diagnosis ?? '').slice(0, 400)}`)
     const actualChangedFiles = listChangedFiles()
     const expected = [...input.changedFiles].sort()
     const actual = [...actualChangedFiles].sort()
@@ -722,7 +724,8 @@ try {
   // 2026-12-14: @openai/agents stops at 10 turns by default (run 49319659403: "Max turns (10) exceeded" while still
   // discovering source). A full repair is discover → read → diagnose → checkpoint → patch → checks → verify → complete.
   // Command spending stays bounded by LIVE_REPAIR_MAX_ATTEMPTS; this only bounds conversation turns.
-  await run(agent, objective, { maxTurns: Number(process.env.LIVE_REPAIR_MAX_TURNS || 40), callModelInputFilter: trimModelInput as never })
+  const runResult = await run(agent, objective, { maxTurns: Number(process.env.LIVE_REPAIR_MAX_TURNS || 40), callModelInputFilter: trimModelInput as never })
+  console.log(`[agent final message] ${String((runResult as { finalOutput?: unknown }).finalOutput ?? '').slice(0, 1500)}`)
   if (!terminalResult) {
     const actualChangedFiles = listChangedFiles()
     const fallback: FinalResult = {
