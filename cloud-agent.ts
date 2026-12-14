@@ -485,14 +485,15 @@ const completeRepair = tool({
     if (input.status === 'REPAIR_VERIFIED') {
       if (currentState !== 'REGRESSION_VERIFY') return { status: 'ERROR', message: `Verified repair cannot complete from ${currentState}.` }
       if (!input.verification.length || input.verification.some((entry) => entry.status !== 'PASS')) return { status: 'ERROR', message: 'REPAIR_VERIFIED requires every reported verification gate to PASS.' }
-      await emitStatus('SUCCEEDED', 'Repair verified.')
+      // 2026-12-14: no SUCCEEDED/FAILED transition here. The application's result endpoint adjudicates the result and
+      // applies the terminal state itself (result/route.ts terminalState); reporting it first made the task terminal and
+      // the endpoint then refused every result with 409 "already terminal" (runs 49319659403, 49320288596).
     } else if (input.status === 'HUMAN_CONFIRMATION_REQUIRED') {
       if (!['LOCATING_SOURCE', 'BEHAVIOR_VERIFY'].includes(currentState)) return { status: 'ERROR', message: `Human confirmation cannot be requested from ${currentState}.` }
       if (!input.humanConfirmationReason) return { status: 'ERROR', message: 'Human confirmation reason is required.' }
       await emitStatus('HUMAN_CONFIRMATION_REQUIRED', 'Human confirmation is required before the candidate repair can be applied.', null, input.humanConfirmationReason)
     } else {
       if (input.rollback.needed && !input.rollback.completed) return { status: 'ERROR', message: 'A required rollback must be completed before REPAIR_FAILED.' }
-      if (currentState !== 'FAILED') await emitStatus('FAILED', 'Repair was not verified.', null, input.failureCode)
     }
 
     const result: FinalResult = {
@@ -618,8 +619,7 @@ try {
       verification: [], rollback: { needed: actualChangedFiles.length > 0, completed: false },
       failureCode: 'BEHAVIOR_NOT_FIXED', humanConfirmationReason: null,
     }
-    if (currentState !== 'FAILED') await emitStatus('FAILED', 'Agent execution ended without a terminal repair result.')
-    await persistFinalResult(fallback)
+    await persistFinalResult(fallback) // the result endpoint applies FAILED
   }
   console.log('Live repair execution completed with terminal status:', terminalResult?.status)
   if (terminalResult?.status === 'REPAIR_FAILED') process.exitCode = 1
@@ -639,14 +639,16 @@ try {
   // 2026-12-14: the result is submitted BEFORE the FAILED transition. In the other order the task was already
   // terminal, the control plane refused the result (409) and no result artifact was written, so the workflow's
   // "Require terminal repair result" step failed on top of the real error.
+  let resultAccepted = false
   try {
     await persistFinalResult(fallback)
+    resultAccepted = true // the result endpoint applied the terminal state
   } catch (persistenceError) {
     console.error('Unable to persist repair failure result:', persistenceError instanceof Error ? persistenceError.message : String(persistenceError))
     try { writeFileSync(resultPath, JSON.stringify(fallback, null, 2)) } catch { /* the finalize step reports the stop */ }
   }
   try {
-    if (currentState !== 'FAILED' && stateTransitions[currentState].includes('FAILED')) await emitStatus('FAILED', 'Repair execution failed.', null, message)
+    if (!resultAccepted && currentState !== 'FAILED' && stateTransitions[currentState].includes('FAILED')) await emitStatus('FAILED', 'Repair execution failed.', null, message)
   } catch (transitionError) {
     console.error('Unable to report the FAILED transition:', transitionError instanceof Error ? transitionError.message : String(transitionError))
   }
