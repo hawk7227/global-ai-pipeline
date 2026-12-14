@@ -26,6 +26,27 @@ function clipText(text: string, limit = TOOL_TEXT_LIMIT, keep: 'start' | 'end' =
   const note = `\n[clipped: ${text.length - limit} of ${text.length} characters omitted]\n`
   return keep === 'start' ? text.slice(0, limit) + note : note + text.slice(text.length - limit)
 }
+
+// 2026-12-14: the whole request is limited to 60,000 text characters by the context firewall
+// (CONTEXT_FIREWALL_REQUEST_TOO_LARGE, run 49321159151): the agent resends its full history every turn, so a long repair
+// eventually crosses it. Before each model call, the oldest tool outputs are replaced by a short note (newest first are
+// kept whole) until the request fits. Calls and their results stay paired; the task text and the agent's own messages
+// are never removed, and the agent can re-run any tool whose old output it needs.
+const REQUEST_TEXT_BUDGET = 45000
+const OMITTED = '[older tool output omitted to stay within the context limit; call the tool again if you need it]'
+function trimModelInput({ modelData }: { modelData: { input: unknown[]; instructions?: string } }) {
+  const items = modelData.input.map((item) => (item && typeof item === 'object' ? { ...(item as Record<string, unknown>) } : item))
+  const size = () => JSON.stringify(items).length + (modelData.instructions?.length ?? 0)
+  for (let index = 1; index < items.length - 1 && size() > REQUEST_TEXT_BUDGET; index += 1) {
+    const item = items[index] as Record<string, unknown> | undefined
+    if (!item || item.type !== 'function_call_result') continue
+    const output = item.output as unknown
+    if (typeof output === 'string') item.output = OMITTED
+    else if (output && typeof output === 'object' && 'text' in (output as Record<string, unknown>)) item.output = { ...(output as Record<string, unknown>), text: OMITTED }
+    else item.output = { type: 'text', text: OMITTED }
+  }
+  return { ...modelData, input: items as typeof modelData.input }
+}
 const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd()
 const taskId = requiredEnv('LIVE_REPAIR_TASK_ID')
 const appDataUrl = requiredEnv('APP_DATA_URL').replace(/\/$/, '')
@@ -645,7 +666,7 @@ try {
   // 2026-12-14: @openai/agents stops at 10 turns by default (run 49319659403: "Max turns (10) exceeded" while still
   // discovering source). A full repair is discover → read → diagnose → checkpoint → patch → checks → verify → complete.
   // Command spending stays bounded by LIVE_REPAIR_MAX_ATTEMPTS; this only bounds conversation turns.
-  await run(agent, objective, { maxTurns: Number(process.env.LIVE_REPAIR_MAX_TURNS || 40) })
+  await run(agent, objective, { maxTurns: Number(process.env.LIVE_REPAIR_MAX_TURNS || 40), callModelInputFilter: trimModelInput as never })
   if (!terminalResult) {
     const actualChangedFiles = listChangedFiles()
     const fallback: FinalResult = {
