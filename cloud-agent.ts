@@ -426,6 +426,35 @@ const patchCodeDiff = tool({
   },
 })
 
+
+let baselineWorktree: string | null = null
+function ensureBaseline(name: string, command: string) {
+  if (!checkpointSha) return
+  if (baselineChecks.some((check) => check.name.trim().toLowerCase() === name.trim().toLowerCase())) return
+  try {
+    if (!baselineWorktree) {
+      const path = join(process.env.RUNNER_TEMP || '/tmp', 'live-repair-baseline')
+      execSync(`git worktree add --detach ${JSON.stringify(path)} ${checkpointSha}`, { cwd: workspaceDir, stdio: 'pipe' })
+      const modules = join(workspaceDir, 'node_modules')
+      if (existsSync(modules)) execSync(`ln -s ${JSON.stringify(modules)} ${JSON.stringify(join(path, 'node_modules'))}`, { stdio: 'pipe' })
+      baselineWorktree = path
+    }
+    let failed = false
+    let output = ''
+    try {
+      output = execSync(command, { cwd: baselineWorktree, encoding: 'utf-8', stdio: 'pipe', maxBuffer: 10 * 1024 * 1024 })
+    } catch (error: unknown) {
+      const failure = error as { stdout?: string; stderr?: string; message?: string }
+      output = failure.stdout || failure.stderr || failure.message || 'Command failed.'
+      failed = true
+    }
+    baselineChecks.push({ name, status: failed ? 'FAIL' : 'PASS', detail: failed ? `Baseline (checkpoint ${checkpointSha.slice(0, 7)}): ${output.slice(0, 480)}` : null })
+    console.log(`Baseline recorded for ${name}: ${failed ? 'FAIL (pre-existing)' : 'PASS'}`)
+  } catch (error) {
+    console.error(`Could not record a baseline for ${name}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 const runLiveCommand = tool({
   name: 'runLiveCommand',
   description: 'Runs a repository-justified local verification command. Network utilities, secret inspection, destructive Git commands, and pushes are blocked.',
@@ -468,7 +497,14 @@ const runLiveCommand = tool({
     // Checks are recorded on both sides of the checkpoint so the control plane can tell a
     // pre-existing failure from one this candidate created.
     const checkRecord = { name: `${purpose}:${command}`, status: (failed ? 'FAIL' : 'PASS') as 'PASS' | 'FAIL', detail: failed ? output.slice(0, 500) : null }
-    if (candidateId) candidateChecks.push(checkRecord)
+    if (candidateId) {
+      // 2026-12-14 (task 16d68f27): a check first run AFTER the change had no baseline, so the control plane counted
+      // main's 1,742 pre-existing type errors as harm the candidate created, and a correct one-file fix was refused.
+      // The first time a check runs on a candidate without a baseline, the same command is run on an untouched
+      // worktree of the checkpoint and recorded as the baseline, so old failures are reported as pre-existing.
+      ensureBaseline(checkRecord.name, command)
+      candidateChecks.push(checkRecord)
+    }
     else baselineChecks.push(checkRecord)
 
     // A verification execution produces a receipt. This is the only way a required gate
